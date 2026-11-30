@@ -1,5 +1,7 @@
 # The Cancellation Tipping Point
 
+🚀 **Live App:** [Open Dashboard]([(https://uber-cancellation-tipping-point.streamlit.app/))
+
 **Bengaluru ride-cancellation intelligence: SQL analysis + one interactive dashboard + a cancellation-risk model.**
 
 > **All data is synthetic.** The 60,000 rides are simulated (`data/generate_data.py`). This is *not* Uber data, and no number here describes real Uber operations.
