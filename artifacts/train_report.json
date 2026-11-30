@@ -1,0 +1,47 @@
+{
+  "split": {
+    "train_start": "2025-06-01 00:10:17",
+    "train_end": "2025-10-15 23:47:51",
+    "fit_rows": 34949,
+    "calibration_rows": 6168,
+    "test_start": "2025-10-16",
+    "test_rows_untouched_until_evaluate": 13528
+  },
+  "gbm_backend": "hist_gradient_boosting",
+  "sklearn": "1.9.1",
+  "models": {
+    "logistic_regression": {
+      "best_params": {
+        "C": 0.1
+      },
+      "cv_auc_mean": 0.7033447553692377,
+      "cv_auc_sd": 0.014048153727732396,
+      "calibration_slice_auc": 0.714301148184685,
+      "calibration_slice_brier_raw": 0.1312766378411209,
+      "calibration_slice_brier_calibrated": 0.12966407144476622,
+      "cost_threshold": 0.19,
+      "seconds": 2.1
+    },
+    "gradient_boosting": {
+      "best_params": {
+        "learning_rate": 0.05,
+        "max_depth": 3,
+        "max_iter": 200
+      },
+      "cv_auc_mean": 0.6973071297319539,
+      "cv_auc_sd": 0.013601343607830177,
+      "calibration_slice_auc": 0.7080890038489597,
+      "calibration_slice_brier_raw": 0.13170846386343502,
+      "calibration_slice_brier_calibrated": 0.13050543392796843,
+      "cost_threshold": 0.18,
+      "seconds": 35.7
+    }
+  },
+  "assumptions": {
+    "take_rate": 0.2,
+    "intervention_cost_inr": 2.0,
+    "assumed_save_rate": 0.15
+  },
+  "deployed_model": "logistic_regression",
+  "deployed_bundle": "bundle_logistic_regression.joblib"
+}
