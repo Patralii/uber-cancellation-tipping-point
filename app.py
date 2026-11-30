@@ -4,11 +4,17 @@
 
 Data: SYNTHETIC. By default the app reads data/rides.csv; if the environment variable DATABASE_URL points to
 the PostgreSQL database created by sql/schema.sql + sql/load.sql, it reads the `rides` table from there instead.
+
+Look and feel: a dark dashboard (deep navy page, slate cards, steel-blue / orange / yellow accents). All colours and
+CSS live in this file (class `T` below), so no other file needs to change.
 """
 from __future__ import annotations
 
+import html
 import json
+import math
 import os
+import re
 
 import joblib
 import numpy as np
@@ -18,12 +24,150 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 from dashboard import analytics as A
-from dashboard import cards
-from dashboard import theme as T
+from dashboard import cards  # only its number formatters and the delta chip are reused
 from ml import config as C
 from ml import economics
 from ml.features import build_inference_row
 from ml.model_utils import group_contributions
+
+
+# ============================================================ look and feel
+class T:
+    """Colour palette + CSS + Plotly styling (dark navy dashboard)."""
+    BG, CARD, SURFACE2, BORDER = "#141A2D", "#252C40", "#2F384F", "#323D55"
+    TEXT, MUTED = "#F4F6FA", "#A3ACBF"
+    BLUE, SKY, YELLOW, ORANGE, RED = "#219EBC", "#8ECAE6", "#FFB703", "#FB8500", "#FF5C5C"
+    LILAC = "#CAD0D2"
+    LIME, GREEN, AZURE = "#B5D334", "#2EC27E", "#3A86FF"   # extra chart colours: lime-yellow, green, bright blue
+    GRID = "#2B334A"
+
+    CSS = f"""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Poppins:wght@500;600;700&family=DM+Sans:wght@400;500;700&display=swap');
+:root {{ --bg:{BG}; --card:{CARD}; --soft:{SURFACE2}; --border:{BORDER}; --text:{TEXT}; --muted:{MUTED};
+        --blue:{BLUE}; --sky:{SKY}; --yellow:{YELLOW}; --orange:{ORANGE}; --red:{RED}; }}
+html, body, .stApp {{ font-family:'DM Sans', system-ui, -apple-system, 'Segoe UI', sans-serif; }}
+.stApp {{ background:var(--bg); color:var(--text); }}
+[data-testid="stHeader"] {{ background:transparent; }}
+#MainMenu, footer {{ visibility:hidden; }}
+[data-testid="stToolbar"], .stDeployButton, [data-testid="stAppDeployButton"] {{ display:none !important; }}
+.block-container {{ padding-top:1.6rem; max-width:1320px; }}
+
+/* Text colours: forced, so the app stays readable whichever base theme .streamlit/config.toml sets */
+.stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp p, .stApp li, .stApp label,
+.stApp [data-testid="stWidgetLabel"] p, .stApp [data-testid="stMarkdownContainer"] p {{ color:var(--text); }}
+.stApp h1, .stApp h2, .stApp h3, .stApp h4 {{ font-family:'Poppins','DM Sans',sans-serif; letter-spacing:-.01em; }}
+.stApp [data-testid="stCaptionContainer"], .stApp [data-testid="stCaptionContainer"] p {{ color:var(--muted); }}
+
+/* sidebar */
+section[data-testid="stSidebar"] {{ background:var(--card); border-right:0; }}
+
+/* inputs */
+.stApp [data-baseweb="select"] > div, .stApp [data-baseweb="input"] > div, .stApp [data-baseweb="base-input"] {{
+    background:var(--soft) !important; border-color:var(--border) !important; }}
+.stApp [data-baseweb="select"] div, .stApp [data-baseweb="select"] span, .stApp input {{
+    color:var(--text) !important; -webkit-text-fill-color:var(--text); }}
+.stApp [data-baseweb="select"] [data-baseweb="tag"], .stApp [data-baseweb="select"] [data-baseweb="tag"] * {{
+    background-color:var(--blue) !important; color:#fff !important; -webkit-text-fill-color:#fff; }}
+.stApp [data-testid="stSliderThumbValue"], .stApp [data-testid="stThumbValue"],
+.stApp [data-testid="stTickBarMin"], .stApp [data-testid="stTickBarMax"] {{ color:var(--text) !important; }}
+[data-baseweb="popover"] ul, [data-baseweb="popover"] li, [data-baseweb="menu"], [data-baseweb="calendar"] {{
+    background:var(--card) !important; color:var(--text) !important; }}
+[data-baseweb="popover"] li:hover {{ background:var(--soft) !important; }}
+[data-baseweb="calendar"] div, [data-baseweb="calendar"] button {{ color:var(--text); }}
+
+/* ---------- hero ---------- */
+.stApp .hero {{ display:flex; justify-content:space-between; align-items:flex-end; gap:24px; margin-bottom:.4rem; }}
+.stApp .hero h1 {{ font-size:2rem; margin:0; line-height:1.1; }}
+.stApp .hero h1 b {{ color:var(--blue); font-weight:700; }}
+.stApp .hero .sub {{ color:var(--muted); margin-top:.35rem; font-size:.95rem; }}
+.stApp .pill {{ display:inline-flex; align-items:center; gap:6px; padding:6px 14px; border-radius:999px; font-size:.74rem;
+              color:var(--muted); background:var(--card); border:1px solid var(--border); white-space:nowrap; }}
+.stApp .pill i {{ width:7px; height:7px; border-radius:50%; background:var(--yellow); display:inline-block; }}
+.stApp .insight {{ background:linear-gradient(90deg, rgba(33,158,188,.16), var(--card) 70%); border-left:4px solid var(--blue); border-radius:14px; padding:12px 18px;
+                 margin:12px 0 18px; font-size:.98rem; color:var(--text);  }}
+.stApp .insight b {{ color:var(--sky); }}
+
+/* ---------- KPI cards: icon tile + label + number (+ small change). Nothing else. ---------- */
+.stApp .kpi-grid {{ display:grid; grid-template-columns:repeat(3, minmax(0,1fr)); gap:14px; margin:6px 0 14px; }}
+@media (min-width: 1800px) {{ .stApp .kpi-grid {{ grid-template-columns:repeat(6, minmax(0,1fr)); }} }}
+@media (max-width: 640px)  {{ .stApp .kpi-grid {{ grid-template-columns:repeat(2, minmax(0,1fr)); }} }}
+.stApp .kpi {{ display:flex; align-items:center; gap:14px; background:var(--card); border-radius:8px; padding:18px 16px; min-width:0; overflow:hidden; }}
+.stApp .kpi-ico {{ width:44px; height:44px; border-radius:8px; display:grid; place-items:center; flex:none;
+                 background:color-mix(in srgb, var(--accent) 18%, var(--card)); }}
+.stApp .kpi-ico i {{ width:16px; height:16px; border-radius:50%; background:var(--accent); display:block; }}
+.stApp .kpi-body {{ min-width:0; flex:1 1 auto; text-align:left; }}
+.stApp .kpi-label {{ font-size:.78rem; font-weight:500; color:var(--muted); line-height:1.25; text-align:left; }}
+.stApp .kpi-value {{ font-family:'Poppins',sans-serif; font-weight:600; font-size:1.55rem; line-height:1.2; margin-top:3px;
+                   color:var(--text); font-variant-numeric:tabular-nums; white-space:nowrap; }}
+.stApp .kpi-unit {{ font-size:.85rem; color:var(--muted); margin-left:2px; font-weight:500; }}
+.stApp .chip-row {{ margin-top:4px; }}
+.stApp .chip {{ display:inline-block; padding:1px 8px; border-radius:999px; white-space:nowrap; font-size:.68rem; font-weight:700;
+              font-variant-numeric:tabular-nums; }}
+.stApp .chip.good {{ color:var(--sky); background:rgba(142,202,230,.15); }}
+.stApp .chip.bad  {{ color:var(--red); background:rgba(255,92,92,.16); }}
+.stApp .chip.flat {{ color:var(--muted); background:rgba(163,172,191,.15); }}
+.stApp .chip-sub:empty {{ display:none; }}
+
+/* ---------- generic cards, notes, section titles ---------- */
+.stApp .card {{ background:var(--card); border-radius:8px; padding:16px 18px; height:100%;  }}
+.stApp .card h4 {{ margin:0 0 4px; font-size:1rem; }}
+.stApp .card .tag {{ font-size:.7rem; color:var(--blue); font-weight:700; text-transform:uppercase; letter-spacing:.08em; }}
+.stApp .card .stat {{ display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:10px 14px; margin:10px 0; }}
+.stApp .card .stat div {{ font-size:.72rem; color:var(--muted); }}
+.stApp .card .stat b {{ display:block; font-family:'Poppins',sans-serif; font-size:1.15rem; color:var(--text); }}
+.stApp .card p {{ color:var(--muted); font-size:.84rem; margin:6px 0 0; line-height:1.45; }}
+.stApp .note {{ background:rgba(255,255,255,.04); border:1px dashed var(--border); border-radius:12px; padding:10px 14px; color:var(--muted); font-size:.85rem; }}
+.stApp .warn {{ background:rgba(255,183,3,.10); border-left:4px solid var(--yellow); border-radius:12px; padding:10px 14px;
+              color:var(--text); font-size:.85rem; }}
+.stApp .section-title {{ font-family:'Poppins',sans-serif; font-size:.95rem; font-weight:700; text-transform:uppercase; letter-spacing:.05em; margin:22px 0 2px; color:var(--text); }}
+.stApp .section-sub {{ color:var(--muted); font-size:.85rem; margin-bottom:8px; }}
+
+/* ---------- charts sit on white cards ---------- */
+[data-testid="stPlotlyChart"] {{ background:var(--card); border-radius:8px; padding:8px 10px;  }}
+
+/* ---------- tabs, metrics, expanders ---------- */
+.stApp button[data-baseweb="tab"] {{ font-family:'Poppins',sans-serif; font-weight:600; letter-spacing:.14em; text-transform:uppercase; font-size:.78rem; }}
+.stApp button[data-baseweb="tab"] p {{ color:var(--muted); }}
+.stApp button[data-baseweb="tab"][aria-selected="true"] p {{ color:var(--text); }}
+.stApp div[data-baseweb="tab-highlight"] {{ background-color:var(--blue) !important; }}
+.stApp div[data-baseweb="tab-border"] {{ background-color:rgba(242,245,250,.10) !important; }}
+.stApp div[data-testid="stMetric"] {{ background:var(--card); border-radius:8px; padding:12px 16px;  }}
+.stApp div[data-testid="stMetric"] * {{ color:var(--text); }}
+.stApp div[data-testid="stMetricLabel"] * {{ color:var(--muted); }}
+.stApp [data-testid="stExpander"] details {{ background:var(--card); border-radius:8px; }}
+.stApp [data-testid="stExpander"] summary, .stApp [data-testid="stExpander"] summary * {{ color:var(--text); }}
+
+/* ---------- tables (plain HTML, so they follow the palette) ---------- */
+.stApp .tblwrap {{ background:var(--card); border-radius:8px; padding:6px 12px; overflow-x:auto; margin:6px 0 12px;
+                  }}
+.stApp table.tbl {{ width:100%; border-collapse:collapse; font-size:.86rem; }}
+.stApp table.tbl th {{ text-align:left; color:var(--muted) !important; background:transparent !important; font-weight:700; font-size:.7rem;
+                     text-transform:uppercase; letter-spacing:.05em; padding:10px; border:0; border-bottom:1px solid var(--border); }}
+.stApp table.tbl td {{ color:var(--text) !important; background:transparent !important; padding:9px 10px; border:0; border-bottom:1px solid var(--border); }}
+.stApp table.tbl tr:last-child td {{ border-bottom:0; }}
+</style>
+"""
+
+    PLOT_LAYOUT = dict(
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        font=dict(family="DM Sans, system-ui, sans-serif", color=TEXT, size=12),
+        margin=dict(l=10, r=10, t=78, b=10),
+        legend=dict(orientation="h", yanchor="bottom", y=1.0, xanchor="left", x=0, font=dict(size=11)),
+        hoverlabel=dict(bgcolor=CARD, bordercolor=BORDER, font=dict(color=TEXT)),
+        title=dict(font=dict(family="Poppins, sans-serif", size=13, color=TEXT), x=0.0, xanchor="left", y=0.97, yanchor="top"),
+    )
+
+    @classmethod
+    def style_fig(cls, fig, title: str | None = None, height: int = 340):
+        """Apply the light theme to a Plotly figure."""
+        fig.update_layout(**cls.PLOT_LAYOUT, height=height)
+        if title:
+            fig.update_layout(title_text=f"<b>{title.upper()}</b>")
+        fig.update_xaxes(gridcolor=cls.GRID, zerolinecolor=cls.GRID, linecolor=cls.BORDER, tickfont=dict(color=cls.MUTED))
+        fig.update_yaxes(gridcolor=cls.GRID, zerolinecolor=cls.GRID, linecolor=cls.BORDER, tickfont=dict(color=cls.MUTED))
+        return fig
+
 
 st.set_page_config(page_title="Cancellation Tipping Point | Bengaluru", page_icon="🚖", layout="wide")
 st.markdown(T.CSS, unsafe_allow_html=True)
@@ -32,6 +176,40 @@ DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 STAGES = ["searching", "early_post_assignment", "en_route", "after_arrival"]
 STAGE_LABEL = {"searching": "Searching (no driver yet)", "early_post_assignment": "Early (<2 min after match)",
                "en_route": "Driver en route", "after_arrival": "After driver arrived"}
+
+
+# ============================================================ KPI cards (simple version)
+def kpi_card(label: str, value: str, unit: str, chip_html: str, accent: str, tip: str) -> str:
+    """One plain card: coloured icon tile, label, big number, small change chip. The hover text explains the metric."""
+    return (f'<div class="kpi" style="--accent:{accent}" title="{html.escape(tip, quote=True)}">'
+            f'<div class="kpi-ico"><i></i></div>'
+            f'<div class="kpi-body"><div class="kpi-label">{html.escape(label)}</div>'
+            f'<div class="kpi-value">{value}<span class="kpi-unit">{unit}</span></div>{chip_html}</div></div>')
+
+
+def build_kpi_html(df: pd.DataFrame, take_rate: float = C.TAKE_RATE) -> str:
+    """Six headline cards for the current filter selection. (HTML is built without indentation on purpose:
+    Streamlit's markdown would treat 4+ leading spaces as a code block.) The small chip is the change vs the prior 4 weeks."""
+    k, d = A.kpis(df, take_rate), A.kpi_deltas(df, 28, take_rate)
+    rev_n, rev_u = cards.fmt_inr(k["revenue_at_risk"])
+    lift, late = k["rain_lift"], k["late_share"]
+    chip = lambda key, kind, good: cards.delta_chip(d.get(key), kind, good, suffix="")  # noqa: E731
+    note = " Small chip = change vs the prior 4 weeks."
+    items = [
+        kpi_card("Ride requests", cards.fmt_int(k["rides"]), "", chip("rides", "rel", "neutral"), T.AZURE,
+                 "Number of ride requests in the current filter selection (synthetic data)." + note),
+        kpi_card("Cancellation rate", f"{k['cancel_rate'] * 100:.1f}", "%", chip("cancel_rate", "pp", "down"), T.ORANGE,
+                 "Cancelled requests / all requests, rider or driver, any stage. Excludes no-driver-found." + note),
+        kpi_card("Failed fulfilment", f"{k['failed_rate'] * 100:.1f}", "%", chip("failed_rate", "pp", "down"), T.RED,
+                 "(Cancellations + no-driver-found) / requests: the share of requests that never became a trip." + note),
+        kpi_card("Revenue at risk", f"₹{rev_n}", rev_u, chip("revenue_at_risk", "rel", "down"), T.YELLOW,
+                 f"{take_rate * 100:.0f}% (assumed take rate) x quoted fare of cancelled + no-driver-found requests. Gross fare is not revenue." + note),
+        kpi_card("Late cancellations", "-" if math.isnan(late) else f"{late * 100:.0f}", "%", chip("late_share", "pp", "down"), T.LIME,
+                 "Share of cancellations after the driver is already on the way or has arrived (wasted driver time)." + note),
+        kpi_card("Rain risk multiple", "-" if math.isnan(lift) else f"{lift:.2f}", "x", chip("rain_lift", "x", "down"), T.SKY,
+                 "Cancel rate of matched rides in rain >= 2.5 mm/h divided by the rate in dry or light rain. Descriptive, not causal." + note),
+    ]
+    return '<div class="kpi-grid">' + "".join(items) + "</div>"
 
 
 # ============================================================ helpers
@@ -45,10 +223,10 @@ def show(fig):
 
 
 def table(df: pd.DataFrame):
-    try:
-        st.dataframe(df, hide_index=True, use_container_width=True)
-    except TypeError:
-        st.dataframe(df, hide_index=True, width="stretch")
+    """Small tables are drawn as HTML so they follow the light palette (st.dataframe uses the config.toml theme)."""
+    raw = df.to_html(index=False, border=0, classes="tbl", escape=True, na_rep="-", justify="left")
+    raw = re.sub(r">\s+<", "><", raw).strip()          # no blank lines / indentation inside the HTML for markdown
+    st.markdown(f'<div class="tblwrap">{raw}</div>', unsafe_allow_html=True)
 
 
 def section(title: str, sub: str = ""):
@@ -66,7 +244,7 @@ def inr(x):
 
 def err_bars(t: pd.DataFrame):
     return dict(type="data", symmetric=False, array=((t.hi - t.rate) * 100).tolist(),
-                arrayminus=((t.rate - t.lo) * 100).tolist(), color="rgba(255,255,255,.45)", thickness=1.2)
+                arrayminus=((t.rate - t.lo) * 100).tolist(), color="rgba(242,245,250,.5)", thickness=1.2)
 
 
 # ============================================================ data + model loading
@@ -137,12 +315,12 @@ tab_over, tab_explore, tab_predict, tab_model = st.tabs(["Overview", "Explore", 
 
 # ============================================================ OVERVIEW
 with tab_over:
-    st.markdown(cards.build_kpi_html(f, take_rate), unsafe_allow_html=True)
+    st.markdown(build_kpi_html(f, take_rate), unsafe_allow_html=True)
     c1, c2 = st.columns([3, 2])
     with c1:
         w = A.weekly_series(f, take_rate)
         fig = make_subplots(specs=[[{"secondary_y": True}]])
-        fig.add_trace(go.Bar(x=w.week, y=w.pct_in_rain * 100, name="Requests in rain (%)", marker_color="rgba(61,139,255,.28)",
+        fig.add_trace(go.Bar(x=w.week, y=w.pct_in_rain * 100, name="Requests in rain (%)", marker_color="rgba(33,158,188,.40)",
                              hovertemplate="%{y:.1f}% in rain<extra></extra>"), secondary_y=True)
         fig.add_trace(go.Scatter(x=w.week, y=w.failed_rate * 100, name="Failed fulfilment (%)", mode="lines",
                                  line=dict(color=T.RED, width=2, dash="dot")), secondary_y=False)
@@ -158,7 +336,7 @@ with tab_over:
         zs = A.zone_summary(f, take_rate).sort_values("rate")
         fig = go.Figure(go.Bar(
             y=zs.pickup_zone, x=zs.rate * 100, orientation="h", error_x=err_bars(zs),
-            marker=dict(color=zs.rate, colorscale=[[0, "#1e3a2b"], [.5, T.AMBER], [1, T.ORANGE]], showscale=False),
+            marker=dict(color=zs.rate, colorscale=[[0, T.GREEN], [.45, T.LIME], [.75, T.YELLOW], [1, T.ORANGE]], showscale=False),
             customdata=np.c_[zs.n, zs.failed_rate * 100, zs.revenue_at_risk / 1e5],
             hovertemplate="<b>%{y}</b><br>Cancel rate %{x:.1f}% (95% CI)<br>%{customdata[0]:,.0f} requests<br>"
                           "Failed fulfilment %{customdata[1]:.1f}%<br>Revenue at risk ₹%{customdata[2]:.1f} L<extra></extra>"))
@@ -208,12 +386,12 @@ with tab_explore:
     fig = go.Figure()
     fig.add_trace(go.Scatter(x=t.drift_bin, y=t.hi * 100, mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip"))
     fig.add_trace(go.Scatter(x=t.drift_bin, y=t.lo * 100, mode="lines", line=dict(width=0), fill="tonexty",
-                             fillcolor="rgba(255,107,53,.18)", showlegend=False, hoverinfo="skip"))
+                             fillcolor="rgba(251,133,0,.18)", showlegend=False, hoverinfo="skip"))
     fig.add_trace(go.Scatter(x=t.drift_bin, y=t.rate * 100, mode="lines+markers", name="Cancel rate", line=dict(color=T.ORANGE, width=3),
                              marker=dict(size=7), customdata=t.n, hovertemplate="Drift %{x:.0f} min<br>%{y:.1f}% cancelled<br>%{customdata:,.0f} rides<extra></extra>"))
     if len(cp):
-        fig.add_vline(x=float(cp.iloc[0].tipping_point_min) - 0.5, line_dash="dash", line_color=T.GREEN,
-                      annotation_text=f"Tipping point: {int(cp.iloc[0].tipping_point_min)}+ min", annotation_font_color=T.GREEN)
+        fig.add_vline(x=float(cp.iloc[0].tipping_point_min) - 0.5, line_dash="dash", line_color=T.RED,
+                      annotation_text=f"Tipping point: {int(cp.iloc[0].tipping_point_min)}+ min", annotation_font_color=T.RED)
     T.style_fig(fig, None, 360)
     fig.update_xaxes(title_text="ETA drift, minutes (tails pooled at -2 and 20)")
     fig.update_yaxes(title_text="% cancelled")
@@ -252,7 +430,7 @@ with tab_explore:
         tdr = A.rate_table(mb, "deadhead_band", target="driver_cancel", min_n=30)
         fig = go.Figure()
         fig.add_trace(go.Bar(x=td.deadhead_band.astype(str), y=td.rate * 100, name="All cancellations", marker_color=T.ORANGE, error_y=err_bars(td)))
-        fig.add_trace(go.Bar(x=tdr.deadhead_band.astype(str), y=tdr.rate * 100, name="Driver-initiated", marker_color=T.PURPLE))
+        fig.add_trace(go.Bar(x=tdr.deadhead_band.astype(str), y=tdr.rate * 100, name="Driver-initiated", marker_color=T.LIME))
         T.style_fig(fig, "Driver deadhead: pickup distance / trip distance", 330)
         fig.update_layout(barmode="group")
         fig.update_yaxes(title_text="% of matched rides")
@@ -260,7 +438,7 @@ with tab_explore:
     with b2:
         hm = A.hour_dow_matrix(f)
         fig = go.Figure(go.Heatmap(z=(hm.values * 100), x=list(hm.columns), y=[DAYS[i] for i in hm.index],
-                                   colorscale=[[0, "#101113"], [.45, "#6b3a25"], [1, T.ORANGE]], colorbar=dict(title="%", thickness=10),
+                                   colorscale=[[0, "#1B2136"], [.35, T.BLUE], [.7, T.YELLOW], [1, T.ORANGE]], colorbar=dict(title="%", thickness=10),
                                    hovertemplate="%{y} %{x}:00<br>%{z:.1f}% cancelled<extra></extra>"))
         T.style_fig(fig, "When: cancel rate by hour and weekday (all requests)", 330)
         fig.update_yaxes(autorange="reversed")
@@ -272,7 +450,7 @@ with tab_explore:
     with d1c:
         cc = f[f.is_cancelled == 1].groupby(["cancellation_stage", "cancelled_by"]).size().reset_index(name="n")
         fig = go.Figure()
-        for who, color in (("rider", T.BLUE), ("driver", T.PURPLE)):
+        for who, color in (("rider", T.AZURE), ("driver", T.ORANGE)):
             s = cc[cc.cancelled_by == who].set_index("cancellation_stage").reindex(STAGES).fillna(0)
             fig.add_trace(go.Bar(x=[STAGE_LABEL[x] for x in STAGES], y=s.n, name=f"Cancelled by {who}", marker_color=color))
         T.style_fig(fig, "Cancellations by stage and who cancelled", 330)
@@ -285,7 +463,7 @@ with tab_explore:
         lon = [C.ZONE_COORDS[z][1] for z in zs.pickup_zone]
         size = (10 + 30 * (zs.n / zs.n.max())).tolist()
         hover = [f"<b>{z}</b><br>{r * 100:.1f}% cancelled<br>{n:,} requests" for z, r, n in zip(zs.pickup_zone, zs.rate, zs.n)]
-        marker = dict(size=size, color=(zs.rate * 100).tolist(), colorscale=[[0, T.GREEN], [.5, T.AMBER], [1, T.RED]],
+        marker = dict(size=size, color=(zs.rate * 100).tolist(), colorscale=[[0, T.GREEN], [.45, T.LIME], [.75, T.YELLOW], [1, T.ORANGE]],
                       showscale=True, colorbar=dict(title="%", thickness=10))
         try:  # tiles need internet in the browser; fall back to a plain lat/lon plot if the map layer is unavailable
             trace_cls = getattr(go, "Scattermap", None)
@@ -370,12 +548,12 @@ with tab_predict:
     row = build_inference_row(inputs)
     p = float(model.proba(row)[0])
     with right:
-        tone = T.RED if p >= 2 * thr else (T.AMBER if p >= thr else T.GREEN)
+        tone = T.RED if p >= 2 * thr else (T.YELLOW if p >= thr else T.GREEN)
         fig = go.Figure(go.Indicator(
-            mode="gauge+number", value=p * 100, number=dict(suffix="%", font=dict(family="Sora", size=44, color=T.TEXT), valueformat=".1f"),
+            mode="gauge+number", value=p * 100, number=dict(suffix="%", font=dict(family="Poppins", size=44, color=T.TEXT), valueformat=".1f"),
             gauge=dict(axis=dict(range=[0, 80], tickcolor=T.MUTED), bar=dict(color=tone, thickness=0.28), bgcolor=T.SURFACE2, borderwidth=0,
-                       steps=[dict(range=[0, thr * 100], color="rgba(6,193,103,.14)"), dict(range=[thr * 100, thr * 200], color="rgba(255,176,32,.14)"),
-                              dict(range=[thr * 200, 80], color="rgba(255,59,92,.16)")],
+                       steps=[dict(range=[0, thr * 100], color="rgba(33,158,188,.20)"), dict(range=[thr * 100, thr * 200], color="rgba(255,183,3,.30)"),
+                              dict(range=[thr * 200, 80], color="rgba(255,92,92,.22)")],
                        threshold=dict(line=dict(color=T.TEXT, width=3), thickness=0.8, value=thr * 100))))
         T.style_fig(fig, "Calibrated cancellation probability", 290)
         fig.update_layout(margin=dict(l=34, r=34, t=78, b=10))
@@ -387,7 +565,7 @@ with tab_predict:
     with e1:
         gc = group_contributions(model, row, bundle["baseline"]).head(8).iloc[::-1]
         fig = go.Figure(go.Bar(y=gc.group, x=gc.contribution * 100, orientation="h",
-                               marker_color=[T.ORANGE if v > 0 else T.GREEN for v in gc.contribution],
+                               marker_color=[T.RED if v > 0 else T.GREEN for v in gc.contribution],
                                hovertemplate="%{y}: %{x:+.1f} pp<extra></extra>"))
         T.style_fig(fig, "What moves this ride's risk vs a typical ride", 330)
         fig.update_xaxes(title_text="change in probability, percentage points")
@@ -466,14 +644,14 @@ with tab_model:
         z = [[cf["tn"], cf["fp"]], [cf["fn"], cf["tp"]]]
         fig = go.Figure(go.Heatmap(z=z, x=["Predicted: stays", "Predicted: cancels"], y=["Actually stays", "Actually cancels"],
                                    text=[[f"{v:,}" for v in r_] for r_ in z], texttemplate="%{text}", showscale=False,
-                                   colorscale=[[0, "#101113"], [1, "#1f6f4a"]]))
+                                   colorscale=[[0, "#1B2136"], [1, "#2E7D5B"]]))
         T.style_fig(fig, f"Confusion matrix @ {mt['threshold'] * 100:.0f}% threshold", 320)
         fig.update_yaxes(autorange="reversed")
         show(fig)
 
     imp = pd.DataFrame(metrics["deployed_group_importance"]).sort_values("auc_drop")
     fig = go.Figure(go.Bar(y=imp.group, x=imp.auc_drop, orientation="h", marker_color=T.GREEN,
-                           error_x=dict(type="data", array=imp.auc_drop_sd.tolist(), color="rgba(255,255,255,.4)")))
+                           error_x=dict(type="data", array=imp.auc_drop_sd.tolist(), color="rgba(242,245,250,.5)")))
     T.style_fig(fig, "What the model relies on: AUC lost when a feature group is shuffled", 360)
     fig.update_xaxes(title_text="drop in ROC-AUC (larger = more important)")
     show(fig)
@@ -506,7 +684,7 @@ with tab_model:
     fig = go.Figure()
     fig.add_trace(go.Scatter(x=curve.threshold * 100, y=curve.net_value, mode="lines", line=dict(color=T.GREEN, width=3), name="Net value (₹)"))
     fig.add_hline(y=0, line_color=T.MUTED, line_dash="dot")
-    fig.add_vline(x=thr_sel * 100, line_color=T.AMBER, line_dash="dash", annotation_text="your threshold", annotation_font_color=T.AMBER)
+    fig.add_vline(x=thr_sel * 100, line_color=T.YELLOW, line_dash="dash", annotation_text="your threshold", annotation_font_color=T.YELLOW)
     T.style_fig(fig, f"Net value vs flag threshold (best here: {best.threshold * 100:.0f}%)", 320)
     fig.update_xaxes(title_text="flag rides with predicted risk above (%)")
     fig.update_yaxes(title_text="net value on test rides (₹)")
