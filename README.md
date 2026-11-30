@@ -1,6 +1,6 @@
 # The Cancellation Tipping Point
 
-🚀 **Live App:** [Open Dashboard]([(https://uber-cancellation-tipping-point.streamlit.app/))
+🚀 **Live App:** [Open Dashboard](https://uber-cancellation-tipping-point.streamlit.app/)
 
 **Bengaluru ride-cancellation intelligence: SQL analysis + one interactive dashboard + a cancellation-risk model.**
 
